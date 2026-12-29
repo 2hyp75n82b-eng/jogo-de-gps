@@ -1,3 +1,6 @@
+Substitua **todo** o `index.html` por este:
+
+```html
 <!doctype html>
 <html lang="pt-BR">
 <head>
@@ -20,4 +23,336 @@
   button { font:inherit; font-weight:600; padding:12px; border-radius:10px; border:2px solid var(--tx);
            background:transparent; color:var(--tx); }
   #menu button { width:100%; max-width:300px; }
-  #menu .principal { background:var(
+  #menu .principal { background:var(--acc); border-color:var(--acc); color:var(--bg); }
+  #base button { flex:1; }
+  [hidden] { display:none !important; }
+  #stick { position:fixed; z-index:1000; left:calc(50% - 60px); bottom:calc(110px + env(safe-area-inset-bottom, 0px));
+           width:120px; height:120px; border-radius:50%; border:2px solid var(--tx); background:var(--bg);
+           opacity:.85; touch-action:none; }
+  #bola { position:absolute; left:35px; top:35px; width:50px; height:50px; border-radius:50%;
+          background:var(--acc); pointer-events:none; }
+</style>
+</head>
+<body>
+<div id="mapa"></div>
+<div class="painel" id="topo" hidden><div id="placar"></div><small id="status"></small></div>
+<div id="stick" hidden><div id="bola"></div></div>
+<div class="painel" id="base" hidden><button id="voltar">Menu</button><button id="zerar">Zerar</button></div>
+
+<div id="menu">
+  <h1>Territor.io</h1>
+  <button id="jogar" class="principal">Jogar</button>
+  <button data-tela="versao" data-ir="gps" hidden>Versão GPS</button>
+  <button data-tela="versao" id="joy" hidden>Versão Joystick</button>
+  <button data-tela="modos" data-ir="continente" hidden>Grande escala (continentes)</button>
+  <button data-tela="modos" data-ir="estado" hidden>Modo grande (estado)</button>
+  <button data-tela="modos" data-ir="real" hidden>Modo real (só ruas)</button>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@turf/turf@6.5.0/turf.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const status = t => $('status').textContent = t;
+const mapa = L.map('mapa', { zoomControl:false, keyboard:false, preferCanvas:true }).setView([-15,-50], 4);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom:19, attribution:'© OpenStreetMap' }).addTo(mapa);
+
+// zoom da partida, velocidade (pixels por segundo) e número de bots
+const MODOS = {
+  gps:        { z:17, vel:4,  bot:5,  bots:3, ruas:true },
+  real:       { z:17, vel:24, bot:15, bots:3, ruas:true },
+  estado:     { z:8,  vel:60, bot:35, bots:5 },
+  continente: { z:4,  vel:60, bot:30, bots:2 }
+};
+let modo, M, jogadores = [], eu, N = [], V = [], centro, vigia = null, sessao = 0, rodando = false, dx = 0, dy = 0;
+const px = p => mapa.project(p, M.z);
+const dist = (a, b) => px(a).distanceTo(px(b));   // distância em pixels do modo
+
+function tela(nome) {
+  $('jogar').hidden = nome !== 'inicio';
+  document.querySelectorAll('[data-tela]').forEach(b => b.hidden = b.dataset.tela !== nome);
+}
+
+async function carregarRuas(p) {
+  const q = `[out:json][timeout:25];way[highway][highway!~"motorway|trunk|construction|proposed"][access!~"private|no"](around:800,${p.lat},${p.lng});out geom;`;
+  const r = await fetch('https://overpass-api.de/api/interpreter', { method:'POST', body:new URLSearchParams({ data:q }) });
+  if (!r.ok) throw new Error();
+  const nos = [], viz = [], ids = new Map();
+  const id = g => {
+    const k = g.lat + ',' + g.lon;
+    if (!ids.has(k)) { ids.set(k, nos.length); nos.push(L.latLng(g.lat, g.lon)); viz.push(new Set()); }
+    return ids.get(k);
+  };
+  for (const w of (await r.json()).elements)
+    for (let i = 1; i < w.geometry.length; i++) {
+      const a = id(w.geometry[i-1]), b = id(w.geometry[i]);
+      if (a !== b) { viz[a].add(b); viz[b].add(a); }
+    }
+  const vistos = new Set(); let maior = [];
+  for (let i = 0; i < nos.length; i++) {
+    if (vistos.has(i)) continue;
+    const g = [i]; vistos.add(i);
+    for (let j = 0; j < g.length; j++)
+      for (const v of viz[g[j]]) if (!vistos.has(v)) { vistos.add(v); g.push(v); }
+    if (g.length > maior.length) maior = g;
+  }
+  if (maior.length < 20) throw new Error();
+  const novo = new Map(maior.map((v, i) => [v, i]));
+  N = maior.map(v => nos[v]);
+  V = maior.map(v => [...viz[v]].map(u => novo.get(u)));
+  centro = p;
+}
+
+const maisProximo = p => N.reduce((m, n, i) => mapa.distance(p, n) < mapa.distance(p, N[m]) ? i : m, 0);
+
+function caminho(a, b) {
+  const veio = new Map([[a, a]]), fila = [a];
+  for (let i = 0; i < fila.length && !veio.has(b); i++)
+    for (const v of V[fila[i]]) if (!veio.has(v)) { veio.set(v, fila[i]); fila.push(v); }
+  const rota = [];
+  for (let n = b; n !== a && veio.has(n); n = veio.get(n)) rota.unshift(n);
+  return rota;
+}
+
+function criar(nome, cor, pos, vel) {
+  const e = { nome, cor, vel, pos, casa:pos, trilha:[pos], terr:null, rota:[], prox:null };
+  if (M.ruas) { e.no = maisProximo(pos); e.pos = e.casa = N[e.no]; e.trilha = [e.pos]; }
+  e.area = L.geoJSON(null, { style:{ color:cor, weight:2, fillOpacity:.35 } }).addTo(mapa);
+  e.linha = L.polyline([], { color:cor, weight:4 }).addTo(mapa);
+  e.ponto = L.circleMarker(e.pos, { radius:8, color:'#fff', weight:3, fillColor:cor, fillOpacity:1 }).addTo(mapa);
+  jogadores.push(e);
+  return e;
+}
+
+function pintar(e) { e.area.clearLayers(); if (e.terr) e.area.addData(e.terr); }
+
+function placar() {
+  $('placar').innerHTML = jogadores.map(e => {
+    const m2 = e.terr ? turf.area(e.terr) : 0;
+    const t = M.ruas ? Math.round(m2).toLocaleString('pt-BR') + ' m²' : Math.round(m2 / 1e6).toLocaleString('pt-BR') + ' km²';
+    return `<b style="color:${e.cor}">${e.nome}: ${t}</b>`;
+  }).join(' &nbsp; ');
+}
+
+function dominar(e, pontos) {
+  if (pontos.length < 3) return;
+  const anel = pontos.map(p => [p.lng, p.lat]);
+  anel.push(anel[0]);
+  const lado = 15 * mapa.distance(mapa.unproject(px(e.pos), M.z), mapa.unproject(px(e.pos).add([1,0]), M.z));
+  try {
+    turf.unkinkPolygon(turf.polygon([anel])).features.forEach(parte => {
+      if (turf.area(parte) < lado * lado) return;
+      e.terr = e.terr ? turf.union(e.terr, parte) : parte;
+      jogadores.forEach(o => { if (o !== e && o.terr) { o.terr = turf.difference(o.terr, parte); pintar(o); } });
+    });
+  } catch (err) { return; }
+  pintar(e); placar();
+  if (e === eu) try { localStorage.setItem('tr-' + modo, JSON.stringify(e.terr)); } catch (err) {}
+}
+
+function registrar(e, p, esquina) {
+  const t = e.trilha, ultimo = t[t.length-1];
+  if (ultimo && dist(ultimo, p) < (esquina ? .5 : 4)) return;
+  if (e.terr && turf.booleanPointInPolygon([p.lng, p.lat], e.terr)) {
+    if (t.length > 2) dominar(e, [...t, p]);
+    e.trilha = [p];
+  } else {
+    let comp = 0;
+    for (let i = t.length - 2; i >= 0; i--) {
+      comp += dist(t[i], t[i+1]);
+      if (comp >= 50 && dist(p, t[i]) <= 7) { dominar(e, t.slice(i)); e.trilha = t.slice(0, i+1); break; }
+    }
+    e.trilha.push(p);
+  }
+  e.linha.setLatLngs(e.trilha);
+}
+
+const teclas = new Set();
+function direcao() {
+  const t = (a, b) => teclas.has(a) || teclas.has(b) ? 1 : 0;
+  const x = dx + t('arrowright','d') - t('arrowleft','a'), y = dy + t('arrowup','w') - t('arrowdown','s');
+  const n = Math.hypot(x, y);
+  return n < .25 ? [0, 0] : [x / Math.max(1, n), y / Math.max(1, n)];
+}
+
+function sortear(p, min, max) {
+  const a = Math.random() * 2 * Math.PI, r = min + Math.random() * (max - min);
+  return mapa.unproject(px(p).add([Math.cos(a) * r, Math.sin(a) * r]), M.z);
+}
+
+// movimento livre (modos estado e continente)
+function moverLivre(e, dt) {
+  const de = px(e.pos); let ate;
+  if (e === eu) {
+    const [x, y] = direcao();
+    if (!x && !y) return;
+    ate = de.add([x * e.vel * dt, -y * e.vel * dt]);
+  } else {
+    if (!e.rota.length) e.rota = [sortear(e.casa, 40, 120), sortear(e.casa, 40, 120), e.casa];
+    const alvo = px(e.rota[0]), d = de.distanceTo(alvo), passo = e.vel * dt;
+    if (d <= passo) { ate = alvo; e.rota.shift(); }
+    else ate = de.add(alvo.subtract(de).multiplyBy(passo / d));
+  }
+  const p = mapa.unproject(ate, M.z);
+  e.pos = L.latLng(Math.max(-70, Math.min(75, p.lat)), Math.max(-179, Math.min(179, p.lng)));
+  registrar(e, e.pos);
+}
+
+// quanto o trecho a→b aponta para onde o joystick aponta
+function alinhar(a, b, x, y) {
+  const d = px(N[b]).subtract(px(N[a]));
+  return (d.x * x - d.y * y) / ((Math.hypot(d.x, d.y) || 1) * (Math.hypot(x, y) || 1));
+}
+
+function escolher(e) {
+  if (e !== eu || modo === 'gps') {
+    if (!e.rota.length && e !== eu) {
+      const perto = N.map((_, i) => i).filter(i => { const d = dist(N[i], e.casa); return d > 60 && d < 220; });
+      const um = () => perto[Math.floor(Math.random() * perto.length)] ?? e.no;
+      let de = e.no;
+      for (const alvo of [um(), um(), maisProximo(e.casa)]) { e.rota.push(...caminho(de, alvo)); de = alvo; }
+    }
+    return e.rota.shift() ?? null;
+  }
+  const [x, y] = direcao();
+  if (!x && !y) return null;
+  const nota = v => alinhar(e.no, v, x, y);
+  let v = V[e.no].reduce((a, b) => nota(b) > nota(a) ? b : a);
+  if (nota(v) <= .3 && V[e.no].length === 2) v = V[e.no].find(u => u !== e.ant);
+  return v !== undefined && nota(v) > -.3 ? v : null;
+}
+
+function moverRua(e, dt) {
+  let resto = e.vel * dt;
+  if (e === eu && modo !== 'gps') {
+    const [x, y] = direcao();
+    if (!x && !y) return;
+    if (e.prox !== null && alinhar(e.no, e.prox, x, y) < -.5) {
+      e.d = dist(N[e.no], N[e.prox]) - e.d;
+      [e.no, e.prox] = [e.prox, e.no];
+    }
+  }
+  if (e === eu && modo === 'gps') resto *= Math.max(1, e.rota.length / 3);
+  while (resto > 0) {
+    if (e.prox === null) { e.prox = escolher(e); e.d = 0; if (e.prox === null) break; }
+    const a = N[e.no], b = N[e.prox], tam = dist(a, b), passo = Math.min(resto, tam - e.d);
+    e.d += passo; resto -= passo;
+    const f = tam ? e.d / tam : 1, chegou = e.d >= tam - .01;
+    e.pos = L.latLng(a.lat + (b.lat - a.lat) * f, a.lng + (b.lng - a.lng) * f);
+    if (chegou) { e.ant = e.no; e.no = e.prox; e.prox = null; }
+    registrar(e, e.pos, chegou);
+  }
+}
+
+let antes = 0;
+function quadro(agora) {
+  const dt = Math.min((agora - antes) / 1000, .1); antes = agora;
+  if (rodando) {
+    jogadores.forEach(e => { (M.ruas ? moverRua : moverLivre)(e, dt); e.ponto.setLatLng(e.pos); });
+    const c = mapa.getCenter(), k = Math.min(1, dt * 6);
+    mapa.setView([c.lat + (eu.pos.lat - c.lat) * k, c.lng + (eu.pos.lng - c.lng) * k], M.z, { animate:false });
+  }
+  requestAnimationFrame(quadro);
+}
+requestAnimationFrame(quadro);
+
+function limpar() {
+  rodando = false; eu = null;
+  jogadores.forEach(e => { e.area.remove(); e.linha.remove(); e.ponto.remove(); });
+  jogadores = []; $('placar').textContent = '';
+}
+
+async function iniciar(p) {
+  const s = sessao;
+  limpar();
+  if (M.ruas) {
+    status('Carregando as ruas…');
+    try { await carregarRuas(p); }
+    catch (err) { if (s === sessao) status('Não carregou as ruas. Volte ao menu e tente de novo.'); return; }
+    if (s !== sessao) return;
+  }
+  eu = criar('Você', '#d6246e', p, M.vel);
+  try { eu.terr = JSON.parse(localStorage.getItem('tr-' + modo)); pintar(eu); } catch (err) {}
+  [['Azul','#1d6fe0'], ['Verde','#158a4a'], ['Laranja','#d96500'], ['Roxo','#7b3fd1'], ['Ciano','#00838f']]
+    .slice(0, M.bots).forEach(([n, c]) => criar(n, c, sortear(p, 130, 260), M.bot));
+  mapa.setView(eu.pos, M.z, { animate:false });
+  placar(); rodando = true;
+  status('Feche uma volta para dominar.');
+}
+
+function parar() {
+  sessao++; limpar(); dx = dy = 0;
+  if (vigia !== null) { navigator.geolocation.clearWatch(vigia); vigia = null; }
+}
+
+function jogar(nome) {
+  parar();
+  modo = nome; M = MODOS[nome];
+  $('menu').hidden = true; $('topo').hidden = $('base').hidden = false;
+  $('stick').hidden = nome === 'gps';
+  status('Procurando sua posição…');
+  const s = sessao;
+  if (nome !== 'gps') {
+    const comecar = p => { if (s === sessao) iniciar(p); };
+    const padrao = () => comecar(L.latLng(-23.5505, -46.6333));
+    if (!navigator.geolocation) return padrao();
+    return navigator.geolocation.getCurrentPosition(
+      g => comecar(L.latLng(g.coords.latitude, g.coords.longitude)), padrao, { timeout:8000 });
+  }
+  if (!navigator.geolocation) return status('Sem GPS neste navegador.');
+  let carregando = false;
+  vigia = navigator.geolocation.watchPosition(async g => {
+    if (carregando) return;
+    if (g.coords.accuracy > 40) return status('Sinal fraco. Vá para um local aberto.');
+    const p = L.latLng(g.coords.latitude, g.coords.longitude);
+    if (!eu || mapa.distance(centro, p) > 600) { carregando = true; await iniciar(p); carregando = false; return; }
+    const alvo = maisProximo(p), de = eu.prox ?? eu.no;
+    if (mapa.distance(p, N[alvo]) > 35) return status('Chegue mais perto de uma rua.');
+    const rota = caminho(de, alvo);
+    let comp = 0, a = de;
+    for (const n of rota) { comp += mapa.distance(N[a], N[n]); a = n; }
+    if (comp > 120) {
+      Object.assign(eu, { no:alvo, prox:null, rota:[], pos:N[alvo], trilha:[N[alvo]] });
+      eu.linha.setLatLngs([]);
+      return status('Salto grande: o rastro foi cortado.');
+    }
+    eu.rota = rota;
+    status('GPS ativo. Ande e feche uma volta.');
+  }, e => status(e.code === 1 ? 'Permita a localização no navegador.' : 'Sem posição. Tentando…'),
+  { enableHighAccuracy:true, maximumAge:2000, timeout:15000 });
+}
+
+$('jogar').onclick = () => tela('versao');
+$('joy').onclick = () => tela('modos');
+document.querySelectorAll('[data-ir]').forEach(b => b.onclick = () => jogar(b.dataset.ir));
+$('voltar').onclick = () => {
+  parar(); $('menu').hidden = false; $('topo').hidden = $('base').hidden = $('stick').hidden = true;
+  tela('inicio');
+};
+$('zerar').onclick = () => {
+  if (!eu) return;
+  try { localStorage.removeItem('tr-' + modo); } catch (err) {}
+  jogadores.forEach(e => { e.terr = null; e.trilha = [e.pos]; e.linha.setLatLngs([]); pintar(e); });
+  placar();
+};
+
+const stick = $('stick'), bola = $('bola');
+function puxar(e) {
+  const r = stick.getBoundingClientRect();
+  let x = e.clientX - r.left - 60, y = e.clientY - r.top - 60;
+  const f = Math.min(1, 40 / (Math.hypot(x, y) || 1));
+  x *= f; y *= f; dx = x / 40; dy = -y / 40;
+  bola.style.transform = `translate(${x}px, ${y}px)`;
+}
+stick.onpointerdown = e => { stick.setPointerCapture(e.pointerId); puxar(e); };
+stick.onpointermove = e => { if (stick.hasPointerCapture(e.pointerId)) puxar(e); };
+stick.onpointerup = stick.onpointercancel = () => { dx = dy = 0; bola.style.transform = ''; };
+addEventListener('keydown', e => { teclas.add(e.key.toLowerCase()); if (e.key.startsWith('Arrow')) e.preventDefault(); });
+addEventListener('keyup', e => teclas.delete(e.key.toLowerCase()));
+addEventListener('blur', () => teclas.clear());
+</script>
+</body>
+</html>
+```
+
+Nos modos **estado** e **continentes** o movimento é livre (inclusive sobre o mar), e a escala é aproximada, sem seguir fronteiras. Não testei esta versão. Depois do *Commit changes*, abra https://2hyp75n82b-eng.github.io/jogo-de-gps/?v=4
