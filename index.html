@@ -1,6 +1,3 @@
-Copie tudo e cole no `index.html` do repositório:
-
-```html
 <!doctype html>
 <html lang="pt-BR">
 <head>
@@ -11,7 +8,7 @@ Copie tudo e cole no `index.html` do repositório:
 <style>
   :root { --bg:#fff; --tx:#14213d; --acc:#d6246e; color-scheme:light; }
   @media (prefers-color-scheme:dark) { :root { --bg:#14213d; --tx:#f1f5ff; --acc:#ff5c9d; color-scheme:dark; } }
-  html, body { margin:0; height:100%; font-family:system-ui,sans-serif; }
+  html, body { margin:0; height:100%; font-family:system-ui,sans-serif; -webkit-user-select:none; user-select:none; }
   #mapa { position:fixed; inset:0; }
   .painel { position:fixed; left:12px; right:12px; z-index:1000; background:var(--bg); color:var(--tx);
             border:2px solid var(--tx); border-radius:12px; padding:10px 14px; max-width:420px; margin:auto; }
@@ -22,123 +19,184 @@ Copie tudo e cole no `index.html` do repositório:
   button { flex:1; font:inherit; font-weight:600; padding:10px; border-radius:8px; border:2px solid var(--tx);
            background:transparent; color:var(--tx); }
   button.ativo { background:var(--acc); border-color:var(--acc); color:var(--bg); }
+  #stick { display:none; position:fixed; z-index:1000; left:calc(50% - 60px);
+           bottom:calc(110px + env(safe-area-inset-bottom, 0px)); width:120px; height:120px;
+           border-radius:50%; border:2px solid var(--tx); background:var(--bg); opacity:.85; touch-action:none; }
+  #bola { position:absolute; left:35px; top:35px; width:50px; height:50px; border-radius:50%;
+          background:var(--acc); pointer-events:none; }
 </style>
 </head>
 <body>
 <div id="mapa"></div>
 <div class="painel" id="topo">
-  <div id="placar">0 territórios</div>
-  <div id="status">Toque em “Jogar com GPS” para começar.</div>
+  <div id="placar">0 m²</div>
+  <div id="status">Escolha GPS ou Joystick.</div>
 </div>
+<div id="stick"><div id="bola"></div></div>
 <div class="painel" id="base">
-  <button id="gps">Jogar com GPS</button>
-  <button id="teste">Modo teste</button>
+  <button id="gps">GPS</button>
+  <button id="joy">Joystick</button>
   <button id="zerar">Zerar</button>
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/h3-js@4.1.0/dist/h3-js.umd.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@turf/turf@6.5.0/turf.min.js"></script>
 <script>
-const RES = 10;            // tamanho do hexágono (menor número = hexágono maior)
-const PRECISAO_MAX = 50;   // metros
-const VELOCIDADE_MAX = 8;  // m/s, barra carro e saltos de GPS
-const CHAVE = 'conquista-v1';
-const COR = '#d6246e';
-
 const $ = id => document.getElementById(id);
-const mapa = L.map('mapa', { zoomControl:false }).setView([-15, -50], 4);
-L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-  maxZoom:19, attribution:'© OpenStreetMap'
-}).addTo(mapa);
+const COR = '#d6246e';
+const mapa = L.map('mapa', { zoomControl:false, keyboard:false }).setView([-15, -50], 4);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom:19, attribution:'© OpenStreetMap' }).addTo(mapa);
+const area = L.geoJSON(null, { style:{ color:COR, weight:2, fillOpacity:.35 } }).addTo(mapa);
+const rastro = L.polyline([], { color:COR, weight:6 }).addTo(mapa);
+const eu = L.circleMarker([0,0], { radius:8, color:'#fff', weight:3, fillColor:'#14213d', fillOpacity:1 });
 
-const meus = new Set();
-let jogador, vigia = null, teste = false, ultimo = null, zerarArmado = false;
+let modo = null, terr = null, trilha = [], pos = null, vigia = null, anterior = null;
+const status = t => $('status').textContent = t;
+const chave = () => 'conquista-ruas-' + modo;   // GPS e joystick não se misturam
 
-function status(t) { $('status').textContent = t; }
-
-function placar() {
-  let area = 0;
-  meus.forEach(c => area += h3.cellArea(c, 'm2'));
-  $('placar').textContent = meus.size + (meus.size === 1 ? ' território' : ' territórios') +
-    ', ' + Math.round(area).toLocaleString('pt-BR') + ' m²';
+function mostrar() {
+  area.clearLayers();
+  if (terr) area.addData(terr);
+  $('placar').textContent = Math.round(terr ? turf.area(terr) : 0).toLocaleString('pt-BR') + ' m²';
 }
 
-function desenhar(c) {
-  L.polygon(h3.cellToBoundary(c), { color:COR, weight:2, fillOpacity:.35, interactive:false }).addTo(camada);
-}
-const camada = L.layerGroup().addTo(mapa);
-
-function conquistar(c) {
-  if (meus.has(c)) return;
-  meus.add(c);
-  desenhar(c);
-  try { localStorage.setItem(CHAVE, JSON.stringify([...meus])); } catch (e) {}
-  placar();
-}
-
-function mover(lat, lng) {
-  if (!jogador) jogador = L.circleMarker([lat, lng], { radius:8, color:'#fff', weight:3, fillColor:'#14213d', fillOpacity:1 }).addTo(mapa);
-  else jogador.setLatLng([lat, lng]);
-  mapa.setView([lat, lng], Math.max(mapa.getZoom(), 17));
-  conquistar(h3.latLngToCell(lat, lng, RES));
+function dominar(pontos) {
+  if (pontos.length < 3) return;
+  const anel = pontos.map(p => [p.lng, p.lat]);
+  anel.push(anel[0]);
+  try {
+    let ganhou = false;
+    turf.unkinkPolygon(turf.polygon([anel])).features.forEach(parte => {
+      if (turf.area(parte) < 200) return;
+      terr = terr ? turf.union(terr, parte) : parte;
+      ganhou = true;
+    });
+    if (!ganhou) return;
+    try { localStorage.setItem(chave(), JSON.stringify(terr)); } catch (e) {}
+    mostrar();
+    status('Território conquistado!');
+  } catch (e) { status('Não deu para fechar essa área. Tente outra volta.'); }
 }
 
-function posicao(p) {
-  const { latitude:lat, longitude:lng, accuracy } = p.coords;
-  if (accuracy > PRECISAO_MAX) return status('Sinal fraco (±' + Math.round(accuracy) + ' m). Vá para um local aberto.');
-  const agora = { ll:L.latLng(lat, lng), t:p.timestamp };
-  if (ultimo) {
-    const v = mapa.distance(ultimo.ll, agora.ll) / Math.max((agora.t - ultimo.t) / 1000, 1);
-    ultimo = agora;
-    if (v > VELOCIDADE_MAX) return status('Rápido demais. Conquiste a pé.');
+// ponto onde os trechos ab e cd se cruzam
+function cruza(a, b, c, d) {
+  const lado = (p, q, r) => Math.sign((q.lng-p.lng)*(r.lat-p.lat) - (q.lat-p.lat)*(r.lng-p.lng));
+  return lado(a,b,c) * lado(a,b,d) < 0 && lado(c,d,a) * lado(c,d,b) < 0;
+}
+
+function andar(p) {
+  pos = p;
+  eu.setLatLng(p).addTo(mapa);
+  mapa.setView(p, Math.max(mapa.getZoom(), 17), { animate:false });
+  const ultimo = trilha[trilha.length - 1];
+  if (ultimo && mapa.distance(ultimo, p) < 5) return;
+
+  const dentro = terr && turf.booleanPointInPolygon([p.lng, p.lat], terr);
+  if (dentro) {
+    let comp = 0;
+    const volta = [...trilha, p];
+    for (let i = 1; i < volta.length; i++) comp += mapa.distance(volta[i-1], volta[i]);
+    if (trilha.length > 1 && comp >= 40) dominar(volta);
+    trilha = [p];
+  } else {
+    let comp = 0, fechou = -1;
+    for (let i = trilha.length - 2; i >= 0; i--) {
+      comp += mapa.distance(trilha[i], trilha[i+1]);
+      if (comp >= 80 && (mapa.distance(p, trilha[i]) <= 15 || cruza(ultimo, p, trilha[i], trilha[i+1]))) {
+        fechou = i; break;
+      }
+    }
+    if (fechou >= 0) {
+      dominar([...trilha.slice(fechou), p]);
+      trilha = trilha.slice(0, fechou + 1);
+    }
+    trilha.push(p);
   }
-  ultimo = agora;
-  status('GPS ativo (±' + Math.round(accuracy) + ' m). Caminhe para conquistar.');
-  mover(lat, lng);
+  rastro.setLatLngs(trilha);
 }
 
-function pararGps() {
-  if (vigia !== null) navigator.geolocation.clearWatch(vigia);
-  vigia = null; ultimo = null;
-  $('gps').classList.remove('ativo');
-  $('gps').textContent = 'Jogar com GPS';
+function cortarRastro() { trilha = []; anterior = null; rastro.setLatLngs([]); }
+
+function trocar(novo) {
+  if (vigia !== null) { navigator.geolocation.clearWatch(vigia); vigia = null; }
+  modo = novo; cortarRastro(); terr = null; dx = dy = 0;
+  if (modo) try { terr = JSON.parse(localStorage.getItem(chave())); } catch (e) {}
+  mostrar();
+  $('gps').classList.toggle('ativo', modo === 'gps');
+  $('joy').classList.toggle('ativo', modo === 'joy');
+  $('stick').style.display = modo === 'joy' ? 'block' : 'none';
 }
 
 $('gps').onclick = () => {
-  if (vigia !== null) { pararGps(); return status('GPS pausado.'); }
+  if (modo === 'gps') { trocar(null); return status('GPS pausado.'); }
   if (!navigator.geolocation) return status('Este navegador não tem GPS.');
-  teste = false; $('teste').classList.remove('ativo');
-  $('gps').classList.add('ativo');
-  $('gps').textContent = 'Pausar GPS';
+  trocar('gps');
   status('Procurando sua posição…');
-  vigia = navigator.geolocation.watchPosition(posicao, e => {
-    if (e.code === 1) { pararGps(); status('Permita a localização nas configurações do navegador.'); }
-    else status('Não consegui obter a posição. Tentando de novo…');
-  }, { enableHighAccuracy:true, maximumAge:2000, timeout:15000 });
+  vigia = navigator.geolocation.watchPosition(g => {
+    const { latitude, longitude, accuracy } = g.coords;
+    if (accuracy > 40) return status('Sinal fraco (±' + Math.round(accuracy) + ' m).');
+    const p = L.latLng(latitude, longitude);
+    const v = anterior ? mapa.distance(anterior.p, p) / Math.max((g.timestamp - anterior.t) / 1000, 1) : 0;
+    if (v > 8) { cortarRastro(); status('Rápido demais. O rastro foi cortado.'); }
+    else status('Ande e feche uma volta para dominar.');
+    anterior = { p, t:g.timestamp };
+    andar(p);
+  }, e => status(e.code === 1 ? 'Permita a localização no navegador.' : 'Sem posição. Tentando de novo…'),
+  { enableHighAccuracy:true, maximumAge:2000, timeout:15000 });
 };
 
-$('teste').onclick = () => {
-  teste = !teste;
-  $('teste').classList.toggle('ativo', teste);
-  if (teste) pararGps();
-  status(teste ? 'Modo teste: toque no mapa para andar.' : 'Modo teste desligado.');
+$('joy').onclick = () => {
+  if (modo === 'joy') { trocar(null); return status('Joystick desligado.'); }
+  trocar('joy');
+  status('Use o joystick ou as setas. Feche uma volta.');
+  if (pos) return andar(pos);
+  const comecar = p => { if (modo === 'joy') andar(p); };
+  const padrao = () => comecar(L.latLng(-23.5505, -46.6333));
+  if (!navigator.geolocation) return padrao();
+  navigator.geolocation.getCurrentPosition(
+    g => comecar(L.latLng(g.coords.latitude, g.coords.longitude)), padrao, { timeout:8000 });
 };
-mapa.on('click', e => { if (teste) { const p = e.latlng.wrap(); mover(p.lat, p.lng); } });
+
+let dx = 0, dy = 0;
+const stick = $('stick'), bola = $('bola');
+function puxar(e) {
+  const r = stick.getBoundingClientRect();
+  let x = e.clientX - r.left - 60, y = e.clientY - r.top - 60;
+  const f = Math.min(1, 40 / (Math.hypot(x, y) || 1));
+  x *= f; y *= f;
+  dx = x / 40; dy = -y / 40;
+  bola.style.transform = `translate(${x}px, ${y}px)`;
+}
+function soltar() { dx = dy = 0; bola.style.transform = ''; }
+stick.onpointerdown = e => { stick.setPointerCapture(e.pointerId); puxar(e); };
+stick.onpointermove = e => { if (stick.hasPointerCapture(e.pointerId)) puxar(e); };
+stick.onpointerup = stick.onpointercancel = soltar;
+
+const teclas = new Set();
+addEventListener('keydown', e => { teclas.add(e.key.toLowerCase()); if (e.key.startsWith('Arrow')) e.preventDefault(); });
+addEventListener('keyup', e => teclas.delete(e.key.toLowerCase()));
+addEventListener('blur', () => teclas.clear());
+
+setInterval(() => {
+  if (modo !== 'joy' || !pos) return;
+  const t = (a, b) => teclas.has(a) || teclas.has(b) ? 1 : 0;
+  const x = dx + t('arrowright','d') - t('arrowleft','a');
+  const y = dy + t('arrowup','w') - t('arrowdown','s');
+  if (!x && !y) return;
+  const passo = 2 / Math.max(1, Math.hypot(x, y));   // até 2 m a cada 100 ms
+  andar(L.latLng(pos.lat + y * passo / 111320,
+                 pos.lng + x * passo / (111320 * Math.cos(pos.lat * Math.PI / 180))));
+}, 100);
 
 $('zerar').onclick = () => {
-  if (!zerarArmado) {
-    zerarArmado = true; $('zerar').textContent = 'Confirmar?';
-    setTimeout(() => { zerarArmado = false; $('zerar').textContent = 'Zerar'; }, 3000);
-    return;
+  if (!modo) return status('Escolha um modo antes de zerar.');
+  if ($('zerar').textContent === 'Zerar') {
+    $('zerar').textContent = 'Confirmar?';
+    return setTimeout(() => $('zerar').textContent = 'Zerar', 3000);
   }
-  meus.clear(); camada.clearLayers(); placar();
-  try { localStorage.removeItem(CHAVE); } catch (e) {}
-  zerarArmado = false; $('zerar').textContent = 'Zerar';
+  try { localStorage.removeItem(chave()); } catch (e) {}
+  terr = null; cortarRastro(); mostrar(); $('zerar').textContent = 'Zerar';
 };
-
-try { JSON.parse(localStorage.getItem(CHAVE) || '[]').forEach(c => { meus.add(c); desenhar(c); }); } catch (e) {}
-placar();
 </script>
 </body>
 </html>
-```
