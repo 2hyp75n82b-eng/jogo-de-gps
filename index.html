@@ -1,1 +1,144 @@
-keje
+Copie tudo e cole no `index.html` do repositório:
+
+```html
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Conquista no mapa</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  :root { --bg:#fff; --tx:#14213d; --acc:#d6246e; color-scheme:light; }
+  @media (prefers-color-scheme:dark) { :root { --bg:#14213d; --tx:#f1f5ff; --acc:#ff5c9d; color-scheme:dark; } }
+  html, body { margin:0; height:100%; font-family:system-ui,sans-serif; }
+  #mapa { position:fixed; inset:0; }
+  .painel { position:fixed; left:12px; right:12px; z-index:1000; background:var(--bg); color:var(--tx);
+            border:2px solid var(--tx); border-radius:12px; padding:10px 14px; max-width:420px; margin:auto; }
+  #topo { top:calc(12px + env(safe-area-inset-top, 0px)); }
+  #base { bottom:calc(24px + env(safe-area-inset-bottom, 0px)); display:flex; gap:8px; }
+  #placar { font-size:1.4rem; font-weight:700; }
+  #status { font-size:.9rem; }
+  button { flex:1; font:inherit; font-weight:600; padding:10px; border-radius:8px; border:2px solid var(--tx);
+           background:transparent; color:var(--tx); }
+  button.ativo { background:var(--acc); border-color:var(--acc); color:var(--bg); }
+</style>
+</head>
+<body>
+<div id="mapa"></div>
+<div class="painel" id="topo">
+  <div id="placar">0 territórios</div>
+  <div id="status">Toque em “Jogar com GPS” para começar.</div>
+</div>
+<div class="painel" id="base">
+  <button id="gps">Jogar com GPS</button>
+  <button id="teste">Modo teste</button>
+  <button id="zerar">Zerar</button>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/h3-js@4.1.0/dist/h3-js.umd.js"></script>
+<script>
+const RES = 10;            // tamanho do hexágono (menor número = hexágono maior)
+const PRECISAO_MAX = 50;   // metros
+const VELOCIDADE_MAX = 8;  // m/s, barra carro e saltos de GPS
+const CHAVE = 'conquista-v1';
+const COR = '#d6246e';
+
+const $ = id => document.getElementById(id);
+const mapa = L.map('mapa', { zoomControl:false }).setView([-15, -50], 4);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom:19, attribution:'© OpenStreetMap'
+}).addTo(mapa);
+
+const meus = new Set();
+let jogador, vigia = null, teste = false, ultimo = null, zerarArmado = false;
+
+function status(t) { $('status').textContent = t; }
+
+function placar() {
+  let area = 0;
+  meus.forEach(c => area += h3.cellArea(c, 'm2'));
+  $('placar').textContent = meus.size + (meus.size === 1 ? ' território' : ' territórios') +
+    ', ' + Math.round(area).toLocaleString('pt-BR') + ' m²';
+}
+
+function desenhar(c) {
+  L.polygon(h3.cellToBoundary(c), { color:COR, weight:2, fillOpacity:.35, interactive:false }).addTo(camada);
+}
+const camada = L.layerGroup().addTo(mapa);
+
+function conquistar(c) {
+  if (meus.has(c)) return;
+  meus.add(c);
+  desenhar(c);
+  try { localStorage.setItem(CHAVE, JSON.stringify([...meus])); } catch (e) {}
+  placar();
+}
+
+function mover(lat, lng) {
+  if (!jogador) jogador = L.circleMarker([lat, lng], { radius:8, color:'#fff', weight:3, fillColor:'#14213d', fillOpacity:1 }).addTo(mapa);
+  else jogador.setLatLng([lat, lng]);
+  mapa.setView([lat, lng], Math.max(mapa.getZoom(), 17));
+  conquistar(h3.latLngToCell(lat, lng, RES));
+}
+
+function posicao(p) {
+  const { latitude:lat, longitude:lng, accuracy } = p.coords;
+  if (accuracy > PRECISAO_MAX) return status('Sinal fraco (±' + Math.round(accuracy) + ' m). Vá para um local aberto.');
+  const agora = { ll:L.latLng(lat, lng), t:p.timestamp };
+  if (ultimo) {
+    const v = mapa.distance(ultimo.ll, agora.ll) / Math.max((agora.t - ultimo.t) / 1000, 1);
+    ultimo = agora;
+    if (v > VELOCIDADE_MAX) return status('Rápido demais. Conquiste a pé.');
+  }
+  ultimo = agora;
+  status('GPS ativo (±' + Math.round(accuracy) + ' m). Caminhe para conquistar.');
+  mover(lat, lng);
+}
+
+function pararGps() {
+  if (vigia !== null) navigator.geolocation.clearWatch(vigia);
+  vigia = null; ultimo = null;
+  $('gps').classList.remove('ativo');
+  $('gps').textContent = 'Jogar com GPS';
+}
+
+$('gps').onclick = () => {
+  if (vigia !== null) { pararGps(); return status('GPS pausado.'); }
+  if (!navigator.geolocation) return status('Este navegador não tem GPS.');
+  teste = false; $('teste').classList.remove('ativo');
+  $('gps').classList.add('ativo');
+  $('gps').textContent = 'Pausar GPS';
+  status('Procurando sua posição…');
+  vigia = navigator.geolocation.watchPosition(posicao, e => {
+    if (e.code === 1) { pararGps(); status('Permita a localização nas configurações do navegador.'); }
+    else status('Não consegui obter a posição. Tentando de novo…');
+  }, { enableHighAccuracy:true, maximumAge:2000, timeout:15000 });
+};
+
+$('teste').onclick = () => {
+  teste = !teste;
+  $('teste').classList.toggle('ativo', teste);
+  if (teste) pararGps();
+  status(teste ? 'Modo teste: toque no mapa para andar.' : 'Modo teste desligado.');
+};
+mapa.on('click', e => { if (teste) { const p = e.latlng.wrap(); mover(p.lat, p.lng); } });
+
+$('zerar').onclick = () => {
+  if (!zerarArmado) {
+    zerarArmado = true; $('zerar').textContent = 'Confirmar?';
+    setTimeout(() => { zerarArmado = false; $('zerar').textContent = 'Zerar'; }, 3000);
+    return;
+  }
+  meus.clear(); camada.clearLayers(); placar();
+  try { localStorage.removeItem(CHAVE); } catch (e) {}
+  zerarArmado = false; $('zerar').textContent = 'Zerar';
+};
+
+try { JSON.parse(localStorage.getItem(CHAVE) || '[]').forEach(c => { meus.add(c); desenhar(c); }); } catch (e) {}
+placar();
+</script>
+</body>
+</html>
+```
